@@ -2,7 +2,9 @@ package dev.wechirok.douknowdey;
 
 import com.mojang.logging.LogUtils;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import java.util.Arrays;
 import java.util.BitSet;
+import java.util.Comparator;
 import java.util.Map;
 import java.util.WeakHashMap;
 import net.minecraft.network.protocol.game.ClientboundForgetLevelChunkPacket;
@@ -97,7 +99,7 @@ public final class PlayerFlight {
         if (isPlot(player.serverLevel(), pos.x, pos.z)) return false;
         long key = pos.toLong();
         if (flight.revealed.contains(key)) return false;
-        if (flight.mayReveal(player, chunk)) {
+        if (flight.mayReveal(player, chunk) && !flight.closesGap(player, key)) {
             flight.withheld.remove(key);
             flight.placeholders.remove(key);
             flight.revealed.add(key);
@@ -144,7 +146,9 @@ public final class PlayerFlight {
 
     @SubscribeEvent
     public static void playerTick(PlayerTickEvent.Post event) {
-        if (event.getEntity() instanceof ServerPlayer player && !player.isSpectator()) update(player);
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        if (!player.isSpectator()) update(player);
+        AstralMap.sync(player);
     }
 
     public static void update(ServerPlayer player) {
@@ -211,26 +215,129 @@ public final class PlayerFlight {
                 player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
             }
         }
-        for (int x=center.x-1; x<=center.x+1; x++) {
-            for (int z=center.z-1; z<=center.z+1; z++) {
-                long key = ChunkPos.asLong(x,z);
-                if (!tracking.contains(x, z) || revealed.contains(key) || placeholders.contains(key)
-                    || isPlot(level, x, z)) continue;
-                LevelChunk air = new LevelChunk(level, new ChunkPos(x, z));
-                player.connection.send(new ClientboundLevelChunkWithLightPacket(air, level.getLightEngine(), NO_LIGHT, NO_LIGHT));
-                placeholders.add(key);
-                withheld.add(key);
+        boolean guarded = guarded(player);
+        if (guarded) dropTrail(player, center);
+        for (long key : ringAheadFirst(center)) {
+            int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+            if (!tracking.contains(x, z) || revealed.contains(key) || placeholders.contains(key)
+                || isPlot(level, x, z)) continue;
+            if (guarded) {
+                if (key == center.toLong()) makeRoom(player, key);
+                else if (closesGap(player, key) || missingAround(player, key, key) == 0) continue;
             }
+            LevelChunk air = new LevelChunk(level, new ChunkPos(x, z));
+            player.connection.send(new ClientboundLevelChunkWithLightPacket(air, level.getLightEngine(), NO_LIGHT, NO_LIGHT));
+            placeholders.add(key);
+            withheld.add(key);
         }
         var pending = withheld.iterator();
         while (pending.hasNext()) {
             long key = pending.nextLong();
             LevelChunk chunk = chunks.getChunkToSend(key);
-            if (chunk != null && mayReveal(player, chunk)) {
+            if (chunk != null && mayReveal(player, chunk) && !closesGap(player, key)) {
                 pending.remove();
                 player.connection.chunkSender.markChunkPendingToSend(chunk);
             }
         }
+    }
+
+    /*
+     * Gap rule for players without this mod on their client. Xaero's World Map only draws a chunk
+     * when all eight neighbours are loaded on the client, so as long as every placeholder keeps at
+     * least one missing neighbour, the empty placeholders never overwrite the player's map.
+     */
+    private static boolean guarded(ServerPlayer player) {
+        return !player.connection.hasChannel(AstralMap.State.TYPE);
+    }
+
+    /** Whether sending {@code key} would take away the last missing neighbour of a placeholder. */
+    private boolean closesGap(ServerPlayer player, long key) {
+        if (!guarded(player) || clientHas(player, key)) return false;
+        int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                long near = ChunkPos.asLong(x + dx, z + dz);
+                if ((dx | dz) != 0 && placeholders.contains(near) && missingAround(player, near, key) == 0) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Neighbours of {@code key} the client lacks, counting {@code loaded} as present. */
+    private int missingAround(ServerPlayer player, long key, long loaded) {
+        int x = ChunkPos.getX(key), z = ChunkPos.getZ(key), missing = 0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                long near = ChunkPos.asLong(x + dx, z + dz);
+                if ((dx | dz) != 0 && near != loaded && !clientHas(player, near)) missing++;
+            }
+        }
+        return missing;
+    }
+
+    private boolean clientHas(ServerPlayer player, long key) {
+        if (revealed.contains(key) || placeholders.contains(key)) return true;
+        int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
+        return isPlot(level, x, z) && player.getChunkTrackingView().contains(x, z);
+    }
+
+    /** The 3x3 around the player: centre first, then the ring from most ahead to most behind. */
+    private long[] ringAheadFirst(ChunkPos center) {
+        Long[] ring = new Long[8];
+        int i = 0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if ((dx | dz) != 0) ring[i++] = ChunkPos.asLong(center.x + dx, center.z + dz);
+            }
+        }
+        Arrays.sort(ring, Comparator.comparingDouble((Long key) -> -ahead(center, key)));
+        long[] order = new long[9];
+        order[0] = center.toLong();
+        for (int j = 0; j < 8; j++) order[j + 1] = ring[j];
+        return order;
+    }
+
+    private double ahead(ChunkPos center, long key) {
+        return (ChunkPos.getX(key) - center.x) * speed.x + (ChunkPos.getZ(key) - center.z) * speed.z;
+    }
+
+    /** Placeholders left behind outside the 3x3 would line up into a trail Xaero can draw. */
+    private void dropTrail(ServerPlayer player, ChunkPos center) {
+        for (long key : placeholders.toLongArray()) {
+            if (new ChunkPos(key).getChessboardDistance(center) > 1) unload(player, key);
+        }
+    }
+
+    /** The player's own chunk must be sent, so if it would be fully surrounded, unload a neighbour first. */
+    private void makeRoom(ServerPlayer player, long center) {
+        if (missingAround(player, center, center) > 0) return;
+        ChunkPos pos = new ChunkPos(center);
+        long best = 0;
+        boolean found = false, bestPlaceholder = false;
+        double bestAhead = 0;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                if ((dx | dz) == 0 || isPlot(level, pos.x + dx, pos.z + dz)) continue;
+                long key = ChunkPos.asLong(pos.x + dx, pos.z + dz);
+                boolean placeholder = placeholders.contains(key);
+                double ahead = ahead(pos, key);
+                if (!found || placeholder && !bestPlaceholder
+                    || placeholder == bestPlaceholder && ahead < bestAhead) {
+                    best = key;
+                    bestPlaceholder = placeholder;
+                    bestAhead = ahead;
+                    found = true;
+                }
+            }
+        }
+        if (found) unload(player, best);
+    }
+
+    private void unload(ServerPlayer player, long key) {
+        placeholders.remove(key);
+        revealed.remove(key);
+        withheld.add(key);
+        player.connection.send(new ClientboundForgetLevelChunkPacket(new ChunkPos(key)));
     }
 
     private void restore(ServerPlayer player) {
