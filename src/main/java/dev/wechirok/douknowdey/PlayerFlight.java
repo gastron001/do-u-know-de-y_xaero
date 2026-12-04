@@ -99,7 +99,7 @@ public final class PlayerFlight {
         if (isPlot(player.serverLevel(), pos.x, pos.z)) return false;
         long key = pos.toLong();
         if (flight.revealed.contains(key)) return false;
-        if (flight.mayReveal(player, chunk) && !flight.closesGap(player, key)) {
+        if (flight.mayReveal(player, chunk) && flight.losesLastGap(player, key) == null) {
             flight.withheld.remove(key);
             flight.placeholders.remove(key);
             flight.revealed.add(key);
@@ -148,7 +148,6 @@ public final class PlayerFlight {
     public static void playerTick(PlayerTickEvent.Post event) {
         if (!(event.getEntity() instanceof ServerPlayer player)) return;
         if (!player.isSpectator()) update(player);
-        AstralMap.sync(player);
     }
 
     public static void update(ServerPlayer player) {
@@ -165,7 +164,10 @@ public final class PlayerFlight {
         var heights = FlightConfig.heights(dimension);
         if (flight == null) {
             ACTIVE.remove(player);
-            if (ship == null && (!eligible || player.getY() < heights.entry())) return;
+            if (ship == null && (!eligible || player.getY() < heights.entry())) {
+                AstralMap.sync(player);
+                return;
+            }
             flight = new PlayerFlight(player);
             ACTIVE.put(player, flight);
         }
@@ -186,6 +188,7 @@ public final class PlayerFlight {
         flight.phase = ship == null ? FlightRules.phase(previousPhase, eligible, player.getY(), heights, clear) : ship.phase();
         flight.speed = player.position().subtract(flight.previous);
         flight.previous = player.position();
+        if (flight.phase != FlightRules.Phase.NORMAL) AstralMap.sync(player);
         if (previousPhase != flight.phase) {
             if (FlightConfig.DEBUG.get()) LogUtils.getLogger().info("Flight {} for {}", flight.phase, player.getUUID());
             level.getChunkSource().move(player);
@@ -193,6 +196,7 @@ public final class PlayerFlight {
         if (flight.phase == FlightRules.Phase.NORMAL) {
             flight.restore(player);
             ACTIVE.remove(player);
+            AstralMap.sync(player);
         } else {
             flight.refresh(player);
         }
@@ -222,8 +226,11 @@ public final class PlayerFlight {
             if (!tracking.contains(x, z) || revealed.contains(key) || placeholders.contains(key)
                 || isPlot(level, x, z)) continue;
             if (guarded) {
-                if (key == center.toLong()) makeRoom(player, key);
-                else if (closesGap(player, key) || missingAround(player, key, key) == 0) continue;
+                if (key == center.toLong()) {
+                    makeRoom(player, key);
+                    Long exposed;
+                    while ((exposed = losesLastGap(player, key)) != null) unload(player, exposed);
+                } else if (losesLastGap(player, key) != null || missingAround(player, key, key) == 0) continue;
             }
             LevelChunk air = new LevelChunk(level, new ChunkPos(x, z));
             player.connection.send(new ClientboundLevelChunkWithLightPacket(air, level.getLightEngine(), NO_LIGHT, NO_LIGHT));
@@ -234,7 +241,7 @@ public final class PlayerFlight {
         while (pending.hasNext()) {
             long key = pending.nextLong();
             LevelChunk chunk = chunks.getChunkToSend(key);
-            if (chunk != null && mayReveal(player, chunk) && !closesGap(player, key)) {
+            if (chunk != null && mayReveal(player, chunk) && losesLastGap(player, key) == null) {
                 pending.remove();
                 player.connection.chunkSender.markChunkPendingToSend(chunk);
             }
@@ -250,17 +257,16 @@ public final class PlayerFlight {
         return !player.connection.hasChannel(AstralMap.State.TYPE);
     }
 
-    /** Whether sending {@code key} would take away the last missing neighbour of a placeholder. */
-    private boolean closesGap(ServerPlayer player, long key) {
-        if (!guarded(player) || clientHas(player, key)) return false;
+    private Long losesLastGap(ServerPlayer player, long key) {
+        if (!guarded(player) || clientHas(player, key)) return null;
         int x = ChunkPos.getX(key), z = ChunkPos.getZ(key);
         for (int dx = -1; dx <= 1; dx++) {
             for (int dz = -1; dz <= 1; dz++) {
                 long near = ChunkPos.asLong(x + dx, z + dz);
-                if ((dx | dz) != 0 && placeholders.contains(near) && missingAround(player, near, key) == 0) return true;
+                if ((dx | dz) != 0 && placeholders.contains(near) && missingAround(player, near, key) == 0) return near;
             }
         }
-        return false;
+        return null;
     }
 
     /** Neighbours of {@code key} the client lacks, counting {@code loaded} as present. */
@@ -346,8 +352,8 @@ public final class PlayerFlight {
             ChunkPos pos = new ChunkPos(key);
             if (!player.getChunkTrackingView().contains(pos)) return;
             LevelChunk chunk = level.getChunkSource().chunkMap.getChunkToSend(key);
+            if (placeholders.contains(key)) player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
             if (chunk != null) player.connection.chunkSender.markChunkPendingToSend(chunk);
-            else if (placeholders.contains(key)) player.connection.send(new ClientboundForgetLevelChunkPacket(pos));
         });
     }
 
